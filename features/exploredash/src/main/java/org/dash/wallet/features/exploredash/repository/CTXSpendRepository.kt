@@ -33,6 +33,7 @@ import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendApi
 import org.dash.wallet.features.exploredash.network.service.ctxspend.MerchantResponse
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -99,12 +100,30 @@ class CTXSpendException(
     }
 }
 
+/**
+ * The result of walking the paginated merchant endpoint: what arrived, and what did not.
+ *
+ * Completeness cannot be recovered from the list afterwards. A page that answers without a
+ * usable body contributes nothing and leaves no trace, so a walk that lost half the catalogue
+ * is indistinguishable from a short catalogue once it has been flattened into a list. Only the
+ * walk itself can tell the two apart, so it says so here instead of leaving the caller to
+ * guess. Any [missingPages] at all means this is a subset of the catalogue, not the catalogue.
+ */
+data class CTXMerchantPages(
+    val merchants: List<MerchantResponse>,
+    val missingPages: Int
+) {
+    val isComplete: Boolean
+        get() = missingPages == 0
+}
+
 class CTXSpendRepository @Inject constructor(
     private val api: CTXSpendApi,
     private val config: CTXSpendConfig,
     private val tokenAuthenticator: TokenAuthenticator
 ) : DashSpendRepository {
     companion object {
+        private val log = LoggerFactory.getLogger(CTXSpendRepository::class.java)
         private const val MERCHANTS_PER_PAGE = 150
         private const val MAX_MERCHANT_PAGES = 100
         private val REFRESH_TOKEN_EXPIRATION = TimeUnit.DAYS.toMillis(90)
@@ -317,23 +336,54 @@ class CTXSpendRepository @Inject constructor(
     }
 
     /**
-     * Fetches every merchant that CTX offers, walking through all pages of the
-     * paginated /merchants endpoint. Throws if any page fails so that callers can
-     * tell a partial list from a complete one.
+     * Fetches every merchant that CTX offers, walking all pages of the paginated /merchants
+     * endpoint.
+     *
+     * Throws if a page fails outright. A page that answers without a usable body does not
+     * throw: the merchants that did arrive are still worth having, so they are returned with
+     * the gap counted in [CTXMerchantPages.missingPages]. What an incomplete catalogue is
+     * allowed to authorise is the caller's decision, not this function's.
      */
-    suspend fun getAllMerchants(): List<MerchantResponse> {
+    suspend fun getAllMerchants(): CTXMerchantPages {
         val merchants = mutableListOf<MerchantResponse>()
         var page = 1
         var pages = 1
+        var missingPages = 0
 
         do {
             val response = api.getAllMerchants(MERCHANTS_PER_PAGE, page)
-            response.result?.let { merchants.addAll(it) }
-            pages = response.pagination?.pages ?: 1
+            val result = response.result
+
+            if (result == null) {
+                // A 200 carrying no result array is a page we did not get, not a page of
+                // nothing. Skipping it silently is what makes a truncated walk look complete.
+                log.warn("CTX merchant page {} carried no result", page)
+                missingPages++
+            } else {
+                merchants.addAll(result)
+            }
+
+            val reportedPages = response.pagination?.pages
+
+            if (reportedPages == null) {
+                // With no page count there is no way to know this was the last page. Assuming
+                // it was is how a catalogue quietly truncates to its first page.
+                log.warn("CTX merchant page {} carried no pagination", page)
+                missingPages++
+            }
+
+            pages = reportedPages ?: 1
             page++
         } while (page <= pages && page <= MAX_MERCHANT_PAGES)
 
-        return merchants
+        if (pages > MAX_MERCHANT_PAGES) {
+            // The cap keeps a runaway page count from looping forever; stopping at it still
+            // means the rest of the catalogue was never seen.
+            log.warn("CTX reported {} merchant pages, stopped at {}", pages, MAX_MERCHANT_PAGES)
+            missingPages += pages - MAX_MERCHANT_PAGES
+        }
+
+        return CTXMerchantPages(merchants, missingPages)
     }
 
     override suspend fun refreshToken(): Boolean {

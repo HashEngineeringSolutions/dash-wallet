@@ -104,20 +104,21 @@ class CTXMerchantCatalogSource(
     override suspend fun isAvailable(): Boolean = repository.isUserSignedIn()
 
     override suspend fun fetch(): CatalogAnswer {
-        val merchants = repository.getAllMerchants()
-        log.info("CTX returned {} merchants", merchants.size)
+        val pages = repository.getAllMerchants()
+        log.info("CTX returned {} merchants", pages.merchants.size)
 
-        val entries = mapEntries(merchants)
+        val entries = mapEntries(pages.merchants)
 
-        // An empty answer is not an authoritative empty catalogue. getAllMerchants() skips a
-        // page whose `result` is null and defaults missing pagination to one page, so a
-        // well-formed-looking 200 carrying nothing usable is indistinguishable here from a
-        // service that has genuinely stopped selling everything. The second never happens; the
-        // first would delete every CTX merchant.
-        return if (entries.isEmpty()) {
-            CatalogAnswer.Partial(entries, missing = 1)
-        } else {
+        // Completeness is the page walk's answer, never something inferred from what it
+        // returned. A catalogue of 400 merchants whose second page did not arrive still comes
+        // back with 150 of them, and calling that complete deletes the other 250 - exactly the
+        // loss the authoritative/partial split exists to prevent. Emptiness fails the same
+        // test for the same reason: a service that has genuinely stopped selling everything
+        // does not happen, while a response that merely looks like one does.
+        return if (pages.isComplete && entries.isNotEmpty()) {
             CatalogAnswer.Complete(entries)
+        } else {
+            CatalogAnswer.Partial(entries, missing = maxOf(pages.missingPages, 1))
         }
     }
 

@@ -20,6 +20,7 @@ package org.dash.wallet.features.exploredash
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.features.exploredash.network.service.ctxspend.MerchantResponse
 import org.dash.wallet.features.exploredash.repository.CTXMerchantCatalogSource
+import org.dash.wallet.features.exploredash.repository.CTXMerchantPages
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.CatalogAnswer
 import org.junit.Assert.assertEquals
@@ -42,10 +43,13 @@ class MerchantCatalogSourceTest {
         redeemType = "barcode"
     )
 
+    private fun pages(merchants: List<MerchantResponse>, missingPages: Int = 0) =
+        CTXMerchantPages(merchants, missingPages)
+
     @Test
     fun `a populated CTX catalogue is authoritative`() = runTest {
         val repository = mock<CTXSpendRepository> {
-            onBlocking { getAllMerchants() } doReturn listOf(merchant("ctx-1", "Amazon"))
+            onBlocking { getAllMerchants() } doReturn pages(listOf(merchant("ctx-1", "Amazon")))
         }
 
         val answer = CTXMerchantCatalogSource(repository).fetch()
@@ -56,11 +60,10 @@ class MerchantCatalogSourceTest {
 
     @Test
     fun `an empty CTX response is not an authoritative empty catalogue`() = runTest {
-        // getAllMerchants() skips a page whose `result` is null and defaults missing pagination
-        // to one page, so a malformed 200 arrives here as an empty list. Calling that complete
-        // would delete every CTX merchant.
+        // A malformed 200 arrives here as an empty list. Calling that complete would delete
+        // every CTX merchant on the word of a response that said nothing.
         val repository = mock<CTXSpendRepository> {
-            onBlocking { getAllMerchants() } doReturn emptyList()
+            onBlocking { getAllMerchants() } doReturn pages(emptyList())
         }
 
         val answer = CTXMerchantCatalogSource(repository).fetch()
@@ -69,9 +72,34 @@ class MerchantCatalogSourceTest {
     }
 
     @Test
+    fun `a truncated CTX catalogue is not authoritative`() = runTest {
+        // The dangerous shape: pages that did arrive carry real merchants, so the answer looks
+        // healthy, while the merchants on the page that did not arrive would be deleted as
+        // though CTX had stopped selling them.
+        val repository = mock<CTXSpendRepository> {
+            onBlocking { getAllMerchants() } doReturn pages(
+                listOf(merchant("ctx-1", "Amazon"), merchant("ctx-2", "Target")),
+                missingPages = 1
+            )
+        }
+
+        val answer = CTXMerchantCatalogSource(repository).fetch()
+
+        assertTrue("a page that never arrived is not evidence of removal", answer is CatalogAnswer.Partial)
+        assertEquals(
+            "the merchants that did arrive are still worth writing",
+            2,
+            (answer as CatalogAnswer.Partial).entries.size
+        )
+        assertEquals(1, answer.missing)
+    }
+
+    @Test
     fun `a CTX catalogue of nothing but unusable rows is not authoritative`() = runTest {
         val repository = mock<CTXSpendRepository> {
-            onBlocking { getAllMerchants() } doReturn listOf(merchant("ctx-1", null), merchant("ctx-2", " "))
+            onBlocking { getAllMerchants() } doReturn pages(
+                listOf(merchant("ctx-1", null), merchant("ctx-2", " "))
+            )
         }
 
         val answer = CTXMerchantCatalogSource(repository).fetch()
