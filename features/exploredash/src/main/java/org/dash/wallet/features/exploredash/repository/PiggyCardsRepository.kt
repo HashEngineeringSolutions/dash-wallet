@@ -57,6 +57,9 @@ class PiggyCardsRepository @Inject constructor(
 ) : DashSpendRepository {
     companion object {
         const val DEFAULT_COUNTRY = "US"
+
+        /** What PiggyCards puts in an envelope's `code` when it answered the question. */
+        private const val SUCCESS_CODE = 200
         const val DEFAULT_STATE = "CA"
         private val log = LoggerFactory.getLogger(PiggyCardsRepository::class.java)
         private val disabledMerchants = listOf<String>()
@@ -552,16 +555,38 @@ class PiggyCardsRepository @Inject constructor(
 
     /**
      * The purchasable gift cards for one brand, with the globally disabled ones removed.
+     *
+     * Throws when the request produced no answer, because the catalogue sync has to tell a gap
+     * in what it knows from a brand that genuinely sells nothing: a gap must not authorise
+     * deleting that brand's merchant row, while an empty brand is a complete answer that
+     * happens to be empty.
      */
     suspend fun getGiftCardsForBrand(brandId: String): List<Giftcard> {
         val response = api.getGiftCards(DEFAULT_COUNTRY, brandId)
-        val disabled = brandId.toIntOrNull()?.let { disabledGiftCards[it] }.orEmpty()
+            ?: throw IllegalStateException("PiggyCards returned no response for brand $brandId")
 
-        // A missing payload is a failed request, not a brand with nothing in stock. Reading it
-        // as empty stock would mark a purchasable merchant inactive and report the catalogue
-        // complete, so the row would stay wrong until the brand next came back populated.
-        val data = response?.data
-            ?: throw IllegalStateException("PiggyCards returned no gift card data for brand $brandId")
+        val data = response.data
+
+        if (data == null) {
+            // The envelope is the thing to read, not the absence of a list. PiggyCards answers
+            // `{"code":200,"message":"success","data":null}` for a brand it carries nothing for
+            // - brand 25 does it on every single sync - and calling that a failure made the
+            // PiggyCards catalogue permanently incomplete. That is expensive and quietly
+            // harmful: no PiggyCards merchant could ever be removed again, every sync burned
+            // all five retries re-fetching all 122 brands, and the "catalogue incomplete"
+            // warning was always on, so a real transient failure looked like business as usual.
+            if (response.code == SUCCESS_CODE) {
+                log.info("PiggyCards carries no gift cards for brand {}", brandId)
+                return emptyList()
+            }
+
+            throw IllegalStateException(
+                "PiggyCards returned no gift card data for brand $brandId: " +
+                    "${response.code} ${response.message}"
+            )
+        }
+
+        val disabled = brandId.toIntOrNull()?.let { disabledGiftCards[it] }.orEmpty()
 
         return data.filter { giftCard ->
             disabled.none { name -> giftCard.name.contains(name) }
