@@ -19,19 +19,22 @@ package org.dash.wallet.features.exploredash.repository
 
 import com.google.gson.Gson
 import kotlinx.coroutines.flow.Flow
-import org.dash.wallet.common.data.ResponseResource
-import org.dash.wallet.common.data.safeApiCall
-import org.dash.wallet.common.data.unwrap
 import org.dash.wallet.common.util.ResourceString
-import org.dash.wallet.features.exploredash.data.ctxspend.model.GetMerchantResponse
-import org.dash.wallet.features.exploredash.data.ctxspend.model.GiftCardResponse
-import org.dash.wallet.features.exploredash.data.ctxspend.model.LoginRequest
-import org.dash.wallet.features.exploredash.data.ctxspend.model.PurchaseGiftCardRequest
-import org.dash.wallet.features.exploredash.data.ctxspend.model.VerifyEmailRequest
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GetMerchantResponse
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GiftCardResponse
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.LoginRequest
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.PurchaseGiftCardRequest
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.VerifyEmailRequest
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
+import org.dash.wallet.features.exploredash.data.dashspend.model.UpdatedMerchantDetails
 import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendApi
 import org.dash.wallet.features.exploredash.network.service.ctxspend.MerchantResponse
+import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.slf4j.LoggerFactory
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -39,17 +42,24 @@ import javax.net.ssl.SSLHandshakeException
 
 class CTXSpendException(
     message: String,
+    val serviceName: String? = null,
     val errorCode: Int? = null,
     val errorBody: String? = null,
     cause: Throwable? = null
-) : Exception(message, cause) {
+) : IOException(message, cause) {
     var resourceString: ResourceString? = null
-    var giftCardResponse: GiftCardResponse? = null
+    var giftCardResponse: GiftCardInfo? = null
+    var txId: String? = null
     private val errorMap: Map<String, Any>
 
-    constructor(message: ResourceString, giftCardResponse: GiftCardResponse? = null) : this("") {
+    constructor(message: ResourceString, giftCardResponse: GiftCardInfo? = null) : this("") {
         this.resourceString = message
         this.giftCardResponse = giftCardResponse
+    }
+
+    constructor(message: String, giftCardResponse: GiftCardInfo?, txId: String) : this(message) {
+        this.giftCardResponse = giftCardResponse
+        this.txId = txId
     }
 
     init {
@@ -72,130 +82,324 @@ class CTXSpendException(
         }
     val isNetworkError: Boolean
         get() = cause?.let { it is SSLHandshakeException } ?: false
+    val isRegionNotAllowed: Boolean
+        get() = errorBody == "Client Transactions Not Allowed For This Region"
+
+    val isOutOfStock: Boolean
+        get() {
+            val message = errorMap["message"] as? String ?: ""
+            val outOfStockRegex = Regex("Gift card \\d+ is out of stock")
+            return errorCode == 500 && outOfStockRegex.matches(message) || outOfStockRegex.matches(errorBody ?: "")
+        }
+
+    val orderId: String?
+        get() = giftCardResponse?.id
+
+    override fun toString(): String {
+        return "DashSpend error: $message\n  $giftCardResponse\n  $errorCode: $errorBody"
+    }
+}
+
+/**
+ * The result of walking the paginated merchant endpoint: what arrived, and what did not.
+ *
+ * Completeness cannot be recovered from the list afterwards. A page that answers without a
+ * usable body contributes nothing and leaves no trace, so a walk that lost half the catalogue
+ * is indistinguishable from a short catalogue once it has been flattened into a list. Only the
+ * walk itself can tell the two apart, so it says so here instead of leaving the caller to
+ * guess. Any [missingPages] at all means this is a subset of the catalogue, not the catalogue.
+ */
+data class CTXMerchantPages(
+    val merchants: List<MerchantResponse>,
+    val missingPages: Int
+) {
+    val isComplete: Boolean
+        get() = missingPages == 0
 }
 
 class CTXSpendRepository @Inject constructor(
     private val api: CTXSpendApi,
     private val config: CTXSpendConfig,
     private val tokenAuthenticator: TokenAuthenticator
-) : CTXSpendRepositoryInt {
+) : DashSpendRepository {
     companion object {
-        private val ONE_DAY = TimeUnit.DAYS.toMillis(1)
+        private val log = LoggerFactory.getLogger(CTXSpendRepository::class.java)
         private const val MERCHANTS_PER_PAGE = 150
         private const val MAX_MERCHANT_PAGES = 100
+        private val REFRESH_TOKEN_EXPIRATION = TimeUnit.DAYS.toMillis(90)
     }
+    private val giftCardMap = hashMapOf<String, GetMerchantResponse>()
+
     override val userEmail: Flow<String?> = config.observeSecureData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL)
 
-    override suspend fun login(email: String): ResponseResource<Boolean> = safeApiCall {
-        api.login(LoginRequest(email = email)).also {
-            config.setSecuredData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL, email)
-            config.set(CTXSpendConfig.PREFS_DEVICE_UUID, UUID.randomUUID().toString())
-        }
-        true
+    override suspend fun signup(email: String) = login(email)
+
+    override suspend fun login(email: String): Boolean {
+        api.login(LoginRequest(email = email))
+        config.setSecuredData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL, email)
+        config.set(CTXSpendConfig.PREFS_DEVICE_UUID, UUID.randomUUID().toString())
+        return true
     }
 
-    override suspend fun verifyEmail(code: String): ResponseResource<Boolean> = safeApiCall {
+    override suspend fun verifyEmail(code: String): Boolean {
         val email = config.getSecuredData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL)
-        api.verifyEmail(VerifyEmailRequest(email = email!!, code = code)).also {
-            config.setSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN, it?.accessToken!!)
-            config.setSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN, it?.refreshToken!!)
+        val response = api.verifyEmail(VerifyEmailRequest(email = email!!, code = code))
+        val accessToken = response?.accessToken
+        val refreshToken = response?.refreshToken
+
+        if (accessToken.isNullOrBlank() || refreshToken.isNullOrBlank()) {
+            return false
         }
-        config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)?.isNotEmpty() ?: false
+
+        config.saveTokenState(accessToken, refreshToken)
+        return config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)?.isNotEmpty() ?: false
     }
 
     override suspend fun isUserSignedIn() =
         config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)?.isNotEmpty() ?: false
-
-    override suspend fun getCTXSpendEmail() =
-        config.getSecuredData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL)
 
     override suspend fun logout() {
         config.clearAll()
     }
 
     suspend fun reset() {
-        config.setSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN, "")
-        config.setSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN, "")
+        config.clearTokenState()
     }
 
-    override suspend fun purchaseGiftCard(
+    suspend fun purchaseGiftCard(
         cryptoCurrency: String,
         fiatCurrency: String,
         fiatAmount: String,
         merchantId: String
-    ) = safeApiCall {
-        api.purchaseGiftCard(
+    ): GiftCardResponse {
+        return api.purchaseGiftCard(
             purchaseGiftCardRequest = PurchaseGiftCardRequest(
                 cryptoCurrency = "DASH",
-                fiatCurrency = "USD",
+                fiatCurrency = fiatCurrency,
                 fiatAmount = fiatAmount,
                 merchantId = merchantId
             )
         )
     }
 
-    override suspend fun getMerchant(merchantId: String) =
-        api.getMerchant(merchantId)
+    override suspend fun orderGiftcard(
+        cryptoCurrency: String,
+        fiatCurrency: String,
+        order: GiftCardShoppingCart,
+        merchantId: String
+    ): List<GiftCardInfo> {
+        val fiatAmount = order.first().valueAsString
+        val response = purchaseGiftCard(
+            merchantId = merchantId,
+            fiatAmount = fiatAmount,
+            fiatCurrency = fiatCurrency,
+            cryptoCurrency = cryptoCurrency
+        )
 
-    override suspend fun getGiftCardByTxid(txid: String) = safeApiCall {
-        api.getGiftCard(txid)
+        return listOf(
+            GiftCardInfo(
+                response.id,
+                response.merchantName,
+                status = GiftCardStatus.valueOf(response.status.uppercase()),
+                cryptoAmount = response.cryptoAmount,
+                cryptoCurrency = response.cryptoCurrency,
+                paymentCryptoNetwork = response.paymentCryptoNetwork,
+                paymentId = response.paymentId,
+                percentDiscount = response.percentDiscount,
+                rate = response.rate,
+                redeemUrl = response.redeemUrl,
+                fiatAmount = response.fiatAmount,
+                fiatCurrency = response.fiatCurrency,
+                paymentUrls = response.paymentUrls
+            )
+        )
+    }
+
+    override suspend fun getGiftCard(giftCardId: String): List<GiftCardInfo> {
+        val response = getGiftCardByOrderId2(giftCardId)
+
+        return response?.let { card ->
+            listOf(
+                GiftCardInfo(
+                    card.id,
+                    merchantName = card.merchantName,
+                    status = GiftCardStatus.valueOf(card.status.uppercase()),
+                    barcodeUrl = card.barcodeUrl,
+                    cardNumber = card.cardNumber,
+                    cardPin = card.cardPin,
+                    cryptoAmount = card.cryptoAmount,
+                    cryptoCurrency = card.cryptoCurrency,
+                    paymentCryptoNetwork = card.paymentCryptoNetwork,
+                    paymentId = card.paymentId,
+                    percentDiscount = card.percentDiscount,
+                    rate = card.rate,
+                    redeemUrl = card.redeemUrl,
+                    redeemUrlChallenge = card.redeemUrlChallenge,
+                    fiatAmount = card.fiatAmount,
+                    fiatCurrency = card.fiatCurrency,
+                    paymentUrls = card.paymentUrls
+                )
+            )
+        } ?: listOf()
+
+//        return response?.result?.map { card ->
+//            GiftCardInfo(
+//                card.id,
+//                merchantName = card.merchantName,
+//                status = GiftCardStatus.valueOf(card.status.uppercase()),
+//                barcodeUrl = card.barcodeUrl,
+//                cardNumber = card.cardNumber,
+//                cardPin = card.cardPin,
+//                cryptoAmount = card.cryptoAmount,
+//                cryptoCurrency = card.cryptoCurrency,
+//                paymentCryptoNetwork = card.paymentCryptoNetwork,
+//                paymentId = card.paymentId,
+//                percentDiscount = card.percentDiscount,
+//                rate = card.rate,
+//                redeemUrl = card.redeemUrl,
+//                redeemUrlChallenge = card.redeemUrlChallenge,
+//                fiatAmount = card.fiatAmount,
+//                fiatCurrency = card.fiatCurrency,
+//                paymentUrls = card.paymentUrls
+//            )
+//        } ?: listOf()
+    }
+
+    override suspend fun getGiftCardByTxId(giftCardId: String): List<GiftCardInfo> {
+        val response = _getGiftCardByTxId(giftCardId)
+
+        return response?.let {
+            listOf(
+                GiftCardInfo(
+                    response.id,
+                    merchantName = response.merchantName,
+                    status = GiftCardStatus.valueOf(response.status.uppercase()),
+                    barcodeUrl = response.barcodeUrl,
+                    cardNumber = response.cardNumber,
+                    cardPin = response.cardPin,
+                    cryptoAmount = response.cryptoAmount,
+                    cryptoCurrency = response.cryptoCurrency,
+                    paymentCryptoNetwork = response.paymentCryptoNetwork,
+                    paymentId = response.paymentId,
+                    percentDiscount = response.percentDiscount,
+                    rate = response.rate,
+                    redeemUrl = response.redeemUrl,
+                    redeemUrlChallenge = response.redeemUrlChallenge,
+                    fiatAmount = response.fiatAmount,
+                    fiatCurrency = response.fiatCurrency,
+                    paymentUrls = response.paymentUrls
+                )
+            )
+        } ?: listOf()
+    }
+
+    override suspend fun getMerchant(merchantId: String): UpdatedMerchantDetails? {
+        val response = api.getMerchant(merchantId)
+        return response?.let {
+            giftCardMap[merchantId] = it
+            UpdatedMerchantDetails(
+                id = response.id,
+                savingsPercentage = response.discount,
+                denominationsType = response.denominationsType,
+                denominations = response.denominations.map { denom -> denom.toDouble() },
+                redeemType = response.redeemType,
+                enabled = response.enabled
+            )
+        }
+    }
+
+    suspend fun checkToken(): Boolean {
+        val refreshTokenTime = config.get(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN_TIME)
+        val refreshToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN)
+
+        return if (refreshToken.isNullOrBlank()) {
+            reset()
+            false
+        } else if (refreshTokenTime == null) {
+            refreshToken()
+        } else if ((System.currentTimeMillis() - refreshTokenTime) < REFRESH_TOKEN_EXPIRATION) {
+            true
+        } else {
+            refreshToken()
+        }
+    }
+
+//    override suspend fun getMerchant(merchantId: String): GetMerchantResponse? =
+//        api.getMerchant(merchantId)
+
+    private suspend fun _getGiftCardByTxId(txid: String): GiftCardResponse? {
+        return api.getGiftCardByTxId(txid)
+    }
+
+    private suspend fun getGiftCardByOrderId2(orderId: String): GiftCardResponse? {
+        return api.getGiftCardByOrderId(orderId)
     }
 
     /**
-     * Fetches every merchant that CTX offers, walking through all pages of the
-     * paginated /merchants endpoint. Throws if any page fails so that callers can
-     * tell a partial list from a complete one.
+     * Fetches every merchant that CTX offers, walking all pages of the paginated /merchants
+     * endpoint.
+     *
+     * Throws if a page fails outright. A page that answers without a usable body does not
+     * throw: the merchants that did arrive are still worth having, so they are returned with
+     * the gap counted in [CTXMerchantPages.missingPages]. What an incomplete catalogue is
+     * allowed to authorise is the caller's decision, not this function's.
      */
-    override suspend fun getAllMerchants(): List<MerchantResponse> {
+    suspend fun getAllMerchants(): CTXMerchantPages {
         val merchants = mutableListOf<MerchantResponse>()
         var page = 1
         var pages = 1
+        var missingPages = 0
 
         do {
-            val response = safeApiCall { api.getAllMerchants(MERCHANTS_PER_PAGE, page) }.unwrap()
-            response.result?.let { merchants.addAll(it) }
-            pages = response.pagination?.pages ?: 1
+            val response = api.getAllMerchants(MERCHANTS_PER_PAGE, page)
+            val result = response.result
+
+            if (result == null) {
+                // A 200 carrying no result array is a page we did not get, not a page of
+                // nothing. Skipping it silently is what makes a truncated walk look complete.
+                log.warn("CTX merchant page {} carried no result", page)
+                missingPages++
+            } else {
+                merchants.addAll(result)
+            }
+
+            val reportedPages = response.pagination?.pages
+
+            if (reportedPages == null) {
+                // With no page count there is no way to know this was the last page. Assuming
+                // it was is how a catalogue quietly truncates to its first page.
+                log.warn("CTX merchant page {} carried no pagination", page)
+                missingPages++
+            }
+
+            pages = reportedPages ?: 1
             page++
         } while (page <= pages && page <= MAX_MERCHANT_PAGES)
 
-        return merchants
+        if (pages > MAX_MERCHANT_PAGES) {
+            // The cap keeps a runaway page count from looping forever; stopping at it still
+            // means the rest of the catalogue was never seen.
+            log.warn("CTX reported {} merchant pages, stopped at {}", pages, MAX_MERCHANT_PAGES)
+            missingPages += pages - MAX_MERCHANT_PAGES
+        }
+
+        return CTXMerchantPages(merchants, missingPages)
     }
 
     override suspend fun refreshToken(): Boolean {
-        return when (val tokenResponse = tokenAuthenticator.getUpdatedToken()) {
-            is ResponseResource.Success -> {
-                tokenResponse.value?.let {
-                    config.setSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN, it.accessToken ?: "")
-                    config.setSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN, it.refreshToken ?: "")
-                    true
-                } ?: false
-            }
-
-            else -> {
-                config.setSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN, "")
-                config.setSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN, "")
-                false
-            }
-        }
+        // Delegate to the authenticator so this shares the same process-wide lock and token
+        // persistence as the OkHttp retry path, avoiding overlapping refreshes that could
+        // clear a token another caller just rotated.
+        return tokenAuthenticator.refreshAccessToken() != null
     }
-}
 
-interface CTXSpendRepositoryInt {
-    val userEmail: Flow<String?>
-    suspend fun login(email: String): ResponseResource<Boolean>
-    suspend fun verifyEmail(code: String): ResponseResource<Boolean>
-    suspend fun isUserSignedIn(): Boolean
-    suspend fun getCTXSpendEmail(): String?
-    suspend fun logout()
-    suspend fun purchaseGiftCard(
-        cryptoCurrency: String,
-        fiatCurrency: String,
-        fiatAmount: String,
-        merchantId: String
-    ): ResponseResource<GiftCardResponse?>
+    suspend fun getCTXSpendEmail(): String? {
+        return config.getSecuredData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL)
+    }
 
-    suspend fun getMerchant(merchantId: String): GetMerchantResponse?
-    suspend fun getGiftCardByTxid(txid: String): ResponseResource<GiftCardResponse?>
-    suspend fun refreshToken(): Boolean
-    suspend fun getAllMerchants(): List<MerchantResponse>
+    override fun getGiftCardDiscount(merchantId: String, denomination: Double): Double {
+        return giftCardMap[merchantId]?.discount?.let {
+            it.toDouble() / 10000.0
+        } ?: 0.0
+    }
 }
