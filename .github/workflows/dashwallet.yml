@@ -79,7 +79,76 @@ jobs:
 
     - name: Test
       run: bundle exec fastlane test flavor:"" type:"debug"
-      
-    - name: Build
-      if: github.event_name == 'pull_request'
-      run: bundle exec fastlane build flavor:"foss" type:"release"
+
+  # Builds the app the way F-Droid will, since F-Droid is what actually ships it.
+  #
+  # The old step here ran `fastlane build flavor:"foss"`, which could never work in this
+  # fork: that lane downloads explore.db from Dash's private Cloud Storage bucket, then
+  # insists on a google-services.json the workflow never writes, then signs with a keystore
+  # this workflow has no passphrase for. It failed on every pull request it ever ran on, and
+  # was skipped on push, which is the only reason master ever looked green.
+  #
+  # This job mirrors fdroiddata's recipe for hashengineering.darkcoin.wallet instead
+  # (metadata/hashengineering.darkcoin.wallet.yml): subdir wallet, gradle foss, ndk r21d,
+  # ninja-build, and that one scandelete. A separate job because it must NOT inherit the
+  # secrets the job above writes into the workspace - the point is to build with nothing
+  # F-Droid will not have.
+  fdroid-build:
+    name: F-Droid build (foss release)
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: set up JDK
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+
+    # recipe: sudo: apt-get install -y ninja-build
+    - name: Install ninja-build
+      run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+    # recipe: ndk: r21d, which is the same as android.ndkVersion in wallet/build.gradle
+    - name: Install NDK r21d
+      run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;21.3.6528147"
+
+    # recipe: scandelete
+    - name: Apply scandelete
+      run: rm -rf wallet/test/de/schildbach/wallet/util/services/*testnet
+
+    # The teeth of this job. A build that only passes because a secret happens to be sitting
+    # in the workspace tells us nothing about the one F-Droid runs on a clean checkout, so
+    # refuse rather than quietly build something easier. local.properties is on the list
+    # because the SDK path comes from ANDROID_HOME on both F-Droid and GitHub runners.
+    - name: Refuse to build with anything F-Droid will not have
+      run: |
+        status=0
+        for f in wallet/google-services.json \
+                 service.properties \
+                 local.properties \
+                 wallet/assets/explore/explore.db; do
+          if [ -e "$f" ]; then
+            echo "::error file=$f::$f must not exist - F-Droid builds without it"
+            status=1
+          fi
+        done
+        exit $status
+
+    # recipe: subdir wallet + gradle foss. BUILD_PROD is deliberately left unset: F-Droid
+    # does not set it either, so this builds with PIGGY_CARDS_TEST_MERCHANT true exactly as
+    # the released apk does. The test merchants are kept out of the release by the mainnet
+    # check in ExploreSyncWorker, not by that flag, and this is what would catch it if that
+    # ever stopped being true.
+    - name: assembleFossRelease
+      run: ./gradlew :wallet:assembleFossRelease
+
+    - name: Show what was produced
+      run: ls -la wallet/build/outputs/apk/foss/release/
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: wallet-foss-release-unsigned
+        path: wallet/build/outputs/apk/foss/release/*.apk
+        if-no-files-found: error
