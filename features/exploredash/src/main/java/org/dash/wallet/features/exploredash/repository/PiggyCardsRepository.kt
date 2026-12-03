@@ -17,6 +17,7 @@
 
 package org.dash.wallet.features.exploredash.repository
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -114,6 +115,10 @@ class PiggyCardsRepository @Inject constructor(
             } else {
                 false
             }
+        } catch (e: CancellationException) {
+            // Whoever asked has gone away. Reporting that as "not signed in" lets the caller
+            // carry on inside a cancelled coroutine, acting on an answer nobody waited for.
+            throw e
         } catch (e: Exception) {
             log.error("Failed to perform auto login: ${e.message}", e)
             false

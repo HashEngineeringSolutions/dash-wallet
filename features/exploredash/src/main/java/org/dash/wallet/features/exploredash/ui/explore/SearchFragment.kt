@@ -51,7 +51,9 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.Resource
@@ -486,6 +488,11 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
 
         emptyStateJob = viewLifecycleOwner.lifecycleScope.launch {
             val hasAccount = dashSpendViewModel.hasAnyAccount()
+            // The cancel above only takes effect at a suspension point, and the account check
+            // is a long chain of other people's code: one swallowed CancellationException
+            // anywhere in it and this resumes with an answer about a result set that is no
+            // longer on screen. Cheaper to insist on being alive than to trust the chain.
+            ensureActive()
             binding.noAccountsPanel.isVisible = !hasAccount
             binding.noResultsPanel.isVisible = hasAccount
         }
@@ -517,6 +524,10 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
             // Nothing to build the list from. The empty state already invites them to connect.
             return
         }
+
+        // Same reasoning as updateEmptyState: do not enqueue work on behalf of a view that
+        // has gone away, and do not call requireContext() from a detached fragment.
+        currentCoroutineContext().ensureActive()
 
         catalogueSyncRequested = true
         log.info("a gift card service is connected but the catalogue is empty, building it")

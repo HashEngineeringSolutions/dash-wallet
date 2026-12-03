@@ -22,6 +22,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,6 +99,11 @@ class DashSpendAccountsViewModel @Inject constructor(
                     val repository = repositories.getValue(provider)
                     val connected = try {
                         repository.isUserSignedIn()
+                    } catch (ex: CancellationException) {
+                        // A superseded refresh, or a disconnect that cancelled this one on its
+                        // way to clearing the session. Either way its answer is stale, and
+                        // finishing the pass would publish it over the newer one.
+                        throw ex
                     } catch (ex: Exception) {
                         // Treat an unanswerable check as disconnected: offering "Connect" to
                         // someone already signed in is recoverable, hiding it is not.
@@ -108,13 +114,29 @@ class DashSpendAccountsViewModel @Inject constructor(
                     DashSpendAccount(
                         provider = provider,
                         isConnected = connected,
-                        email = if (connected) runCatching { repository.userEmail.first() }.getOrNull() else null
+                        email = if (connected) readEmail(repository) else null
                     )
                 }
             }
 
             _uiState.value = DashSpendAccountsUIState(accounts = accounts, isLoading = false)
         }
+    }
+
+    /**
+     * The address to show beside a connected account, or null if it cannot be read.
+     *
+     * An unreadable address is cosmetic - the row still says "connected" - so it is worth
+     * swallowing. A cancellation is not: it means this refresh has been superseded, and must
+     * travel on rather than be flattened into a missing address.
+     */
+    private suspend fun readEmail(repository: DashSpendRepository): String? = try {
+        repository.userEmail.first()
+    } catch (ex: CancellationException) {
+        throw ex
+    } catch (ex: Exception) {
+        log.warn("could not read a gift card account address: {}", ex.message)
+        null
     }
 
     /**

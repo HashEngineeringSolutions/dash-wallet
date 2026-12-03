@@ -17,6 +17,7 @@
 
 package org.dash.wallet.features.exploredash.repository
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -218,6 +219,10 @@ class PiggyCardsMerchantCatalogSource(
 
         val giftCards = try {
             repository.getGiftCardsForBrand(brand.id)
+        } catch (ex: CancellationException) {
+            // The sync itself is being stopped. That is not this brand failing, and swallowing
+            // it would keep the remaining brands requesting against a dead scope.
+            throw ex
         } catch (ex: Exception) {
             // One brand failing should not cost us the rest of the catalogue, nor this brand's
             // own row: the fetch is reported partial so the sync deletes nothing.

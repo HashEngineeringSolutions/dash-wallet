@@ -24,6 +24,7 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -746,6 +747,10 @@ class DashSpendViewModel @Inject constructor(
     suspend fun hasAnyAccount(): Boolean = providers.values.any {
         try {
             it.isUserSignedIn()
+        } catch (ex: CancellationException) {
+            // Not an unanswerable check: the caller was cancelled. Answering "no account"
+            // would let it resume and paint a stale conclusion over a newer one.
+            throw ex
         } catch (ex: Exception) {
             log.warn("could not check a gift card session: {}", ex.message)
             false

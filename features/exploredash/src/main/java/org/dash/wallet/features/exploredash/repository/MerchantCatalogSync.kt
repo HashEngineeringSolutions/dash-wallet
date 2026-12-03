@@ -17,6 +17,7 @@
 
 package org.dash.wallet.features.exploredash.repository
 
+import kotlinx.coroutines.CancellationException
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
@@ -139,6 +140,10 @@ class MerchantCatalogSync(
                         )
                     }
                 }
+            } catch (ex: CancellationException) {
+                // The worker is being stopped, not this service failing. Carrying on would
+                // run the write pass below against a cancelled scope.
+                throw ex
             } catch (ex: Exception) {
                 // Leave this service's existing rows alone rather than wiping a catalogue
                 // because of one bad response. It is not authoritative, so the delete pass
