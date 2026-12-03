@@ -16,6 +16,16 @@ interface GiftCardProviderDao {
     @Query("SELECT * FROM gift_card_providers")
     suspend fun getAllProviders(): List<GiftCardProvider>
 
+    /**
+     * How many provider rows exist, ignoring the merchant ids passed in.
+     *
+     * Callers pass the PiggyCards test merchants. Those are written by the sync worker itself
+     * rather than by a catalogue sync, so counting them would make a catalogue that has never
+     * been built look populated in the builds that ship them.
+     */
+    @Query("SELECT COUNT(*) FROM gift_card_providers WHERE merchantId NOT IN (:excludedMerchantIds)")
+    suspend fun countProvidersExcept(excludedMerchantIds: List<String>): Int
+
     @Query("SELECT * FROM gift_card_providers WHERE merchantId = :merchantId AND provider = :provider")
     suspend fun getProviderByMerchantId(merchantId: String, provider: String): GiftCardProvider?
 

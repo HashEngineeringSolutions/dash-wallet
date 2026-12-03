@@ -752,6 +752,16 @@ class DashSpendViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Whether the merchant catalogue has never been built.
+     *
+     * Deliberately not the same question as "the search found nothing": a filter or a query
+     * routinely empties the result set while the catalogue behind it is fully populated. This
+     * asks the catalogue itself, so a caller can tell those two apart.
+     */
+    suspend fun isCatalogueEmpty(): Boolean =
+        giftCardProviderDao.countProvidersExcept(PiggyCardsTestMerchants.ALL.map { it.merchantId }) == 0
+
     suspend fun isUserSignedInService(provider: GiftCardProviderType): Boolean {
         return providers[provider]?.isUserSignedIn() == true
     }

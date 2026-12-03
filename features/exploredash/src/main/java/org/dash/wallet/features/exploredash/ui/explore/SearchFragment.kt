@@ -107,6 +107,7 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
 
     /** The empty-state account check in flight, cancelled when the result set changes. */
     private var emptyStateJob: Job? = null
+    private var catalogueSyncRequested = false
     private var previousScreenState: ScreenState = ScreenState.SearchResults
     private var onBackPressedCallback: OnBackPressedCallback? = null
     private var transitionAnimator: AnimatorSet? = null
@@ -196,6 +197,13 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
         setupScreenTransitions()
 
         viewModel.init(args.type)
+
+        // Not in updateEmptyState: that only runs when the search returned nothing, and a
+        // catalogue that was never built is not the same thing as a query that matched nothing.
+        // The test merchants alone are enough results to keep it from ever being reached.
+        if (args.type == ExploreTopic.Merchants) {
+            viewLifecycleOwner.lifecycleScope.launch { syncCatalogueIfNeverBuilt() }
+        }
 
         binding.toolbarTitle.text = getToolbarTitle()
         binding.recenterMapBtn.setOnClickListener { viewModel.recenterMapCallback.call() }
@@ -481,6 +489,38 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
             binding.noAccountsPanel.isVisible = !hasAccount
             binding.noResultsPanel.isVisible = hasAccount
         }
+    }
+
+    /**
+     * Builds the catalogue for an account that was already connected before this screen opened.
+     *
+     * Every other sync trigger is an account *change*: a login, a disconnect, the manual sync in
+     * About. A user who upgrades with working credentials changes nothing, so nothing assembles
+     * the merchant list and Explore stays empty, with the "no results" panel inviting them to
+     * reset filters that were never the problem. Entering Explore with a session and no catalogue
+     * is the one moment that gap is visible, so it is the moment to close it.
+     *
+     * Guarded twice: only when the catalogue is genuinely empty rather than merely filtered down
+     * to nothing, and at most once per view, so a query that matches nothing cannot enqueue a
+     * sync per keystroke. Both matter because the work is enqueued with REPLACE, and a repeated
+     * enqueue would cancel the run already in flight.
+     */
+    private suspend fun syncCatalogueIfNeverBuilt() {
+        // Cheapest question first. isCatalogueEmpty() is one local COUNT, while hasAnyAccount()
+        // can suspend on a token renewal, and for the overwhelming majority of entries into
+        // Explore the catalogue is already populated and there is nothing to ask.
+        if (catalogueSyncRequested || !dashSpendViewModel.isCatalogueEmpty()) {
+            return
+        }
+
+        if (!dashSpendViewModel.hasAnyAccount()) {
+            // Nothing to build the list from. The empty state already invites them to connect.
+            return
+        }
+
+        catalogueSyncRequested = true
+        log.info("a gift card service is connected but the catalogue is empty, building it")
+        ExploreSyncWorker.runForAccountChange(requireContext().applicationContext)
     }
 
     private fun showAccountsDialog() {
