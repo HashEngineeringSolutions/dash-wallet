@@ -27,6 +27,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import org.bitcoinj.core.NetworkParameters
+import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.services.analytics.FireplaceNetworkException
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
@@ -58,7 +60,8 @@ class ExploreSyncWorker @AssistedInject constructor(
     private val exploreRepository: ExploreRepository,
     private val syncStatus: ExploreDataSyncStatus,
     private val exploreConfig: ExploreConfig,
-    private val repositoryFactory: DashSpendRepositoryFactory
+    private val repositoryFactory: DashSpendRepositoryFactory,
+    private val walletDataProvider: WalletDataProvider
 ) : CoroutineWorker(appContext, workerParams) {
     companion object {
         const val USE_TEST_DB_KEY = "use_test_database"
@@ -304,6 +307,9 @@ class ExploreSyncWorker @AssistedInject constructor(
         }
     }
 
+    private fun isMainNet(): Boolean =
+        walletDataProvider.networkParameters.id == NetworkParameters.ID_MAINNET
+
     private suspend fun addPiggyCardsTestMerchantIfNeeded() {
         val database = ExploreDatabase.getAppDatabase(appContext, exploreConfig)
         val merchantDao = database.merchantDao()
@@ -319,7 +325,13 @@ class ExploreSyncWorker @AssistedInject constructor(
             )
         }
 
-        if (!SUPPORT_PIGGY_CARDS_TEST_MERCHANT) {
+        // Never on mainnet, whatever the build flag says. These are development fixtures with
+        // made-up balances, and the flag alone does not keep them off a real network: it is
+        // false only when fastlane's production pipeline sets BUILD_PROD=1, so every other way
+        // of producing a mainnet build — `assembleFossDebug` among them — seeds them. The
+        // deletion above has already run at this point, so a mainnet build that previously
+        // seeded them clears them on its next sync.
+        if (!SUPPORT_PIGGY_CARDS_TEST_MERCHANT || isMainNet()) {
             return
         }
 
