@@ -17,7 +17,6 @@
 package de.schildbach.wallet.payments
 
 import android.content.Context
-import com.google.firebase.FirebaseApp
 import dagger.hilt.android.testing.HiltAndroidTest
 import dagger.hilt.android.testing.HiltTestApplication
 import de.schildbach.wallet.WalletApplication
